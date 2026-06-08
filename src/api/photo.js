@@ -1,3 +1,8 @@
+import {
+  buildPhotoFilterSearchParams,
+  createDefaultPhotoFilter,
+} from '../utils/photoFilter.js'
+
 const IMAGE_TYPES = new Set([
   'image/png',
   'image/jpeg',
@@ -51,11 +56,8 @@ export async function importPhotos(files) {
   return results
 }
 
-export async function fetchPhotosBatch(offset = 0, limit = BATCH_SIZE) {
-  const params = new URLSearchParams({
-    offset: String(offset),
-    limit: String(limit),
-  })
+export async function fetchPhotosBatch(offset = 0, limit = BATCH_SIZE, filter = null) {
+  const params = buildPhotoFilterSearchParams(filter ?? createDefaultPhotoFilter(), offset, limit)
 
   const response = await fetch(`/api/photos?${params}`)
   const data = await response.json().catch(() => ({}))
@@ -78,6 +80,40 @@ export async function deletePhotos(ids) {
   const data = await response.json().catch(() => ({}))
   if (!response.ok) {
     throw new Error(data.error || 'Failed to delete photos')
+  }
+
+  return data
+}
+
+export async function batchUpdatePhotosFromTravel(ids, fromtravel) {
+  const response = await fetch('/api/photos/batch', {
+    method: 'PATCH',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ ids, fromtravel: fromtravel || null }),
+  })
+
+  const data = await response.json().catch(() => ({}))
+  if (!response.ok) {
+    throw new Error(data.error || 'Failed to update photos')
+  }
+
+  return data
+}
+
+export async function batchUpdatePhotosFromRole(ids, role) {
+  const response = await fetch('/api/photos/batch-roles', {
+    method: 'PATCH',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ ids, role: role ?? [] }),
+  })
+
+  const data = await response.json().catch(() => ({}))
+  if (!response.ok) {
+    throw new Error(data.error || 'Failed to update photo roles')
   }
 
   return data

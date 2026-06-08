@@ -1,6 +1,7 @@
 import fs from 'fs/promises'
-import { importPhoto, listPhotosPaginated, getPhotoThumbnail, getPhotoFull, updatePhoto, deletePhotos } from './photo.js'
+import { importPhoto, listPhotosPaginated, getPhotoThumbnail, getPhotoFull, updatePhoto, deletePhotos, batchUpdatePhotosFromTravel, batchUpdatePhotosFromRole, parsePhotoFilter } from './photo.js'
 import { addTravelEntry, listTravels } from './travel.js'
+import { addRoleEntry, listRoles } from './role.js'
 
 function readRequestBody(req) {
   return new Promise((resolve, reject) => {
@@ -45,6 +46,34 @@ export function journalApiPlugin(rootDir) {
     name: 'journal-api',
     configureServer(server) {
       server.middlewares.use(async (req, res, next) => {
+        const photosBatchUrl = req.url?.startsWith('/api/photos/batch')
+          ? new URL(req.url, 'http://localhost')
+          : null
+
+        if (photosBatchUrl && photosBatchUrl.pathname === '/api/photos/batch-roles' && req.method === 'PATCH') {
+          try {
+            const body = await readRequestBody(req)
+            const payload = JSON.parse(body)
+            const result = await batchUpdatePhotosFromRole(rootDir, payload.ids, payload.role)
+            sendJson(res, 200, result)
+          } catch (error) {
+            sendJson(res, 500, { error: error.message || 'Failed to update photo roles' })
+          }
+          return
+        }
+
+        if (photosBatchUrl && photosBatchUrl.pathname === '/api/photos/batch' && req.method === 'PATCH') {
+          try {
+            const body = await readRequestBody(req)
+            const payload = JSON.parse(body)
+            const result = await batchUpdatePhotosFromTravel(rootDir, payload.ids, payload.fromtravel)
+            sendJson(res, 200, result)
+          } catch (error) {
+            sendJson(res, 500, { error: error.message || 'Failed to update photos' })
+          }
+          return
+        }
+
         const photoUpdateMatch = req.url?.match(/^\/api\/photos\/([^/]+)\/?$/)
 
         if (photoUpdateMatch && req.method === 'PATCH') {
@@ -105,7 +134,8 @@ export function journalApiPlugin(rootDir) {
             try {
               const offset = photosUrl.searchParams.get('offset')
               const limit = photosUrl.searchParams.get('limit')
-              const result = await listPhotosPaginated(rootDir, offset, limit)
+              const filter = parsePhotoFilter(photosUrl.searchParams)
+              const result = await listPhotosPaginated(rootDir, offset, limit, filter)
               sendJson(res, 200, result)
             } catch (error) {
               sendJson(res, 500, { error: error.message || 'Failed to load photos' })
@@ -161,6 +191,33 @@ export function journalApiPlugin(rootDir) {
               sendJson(res, 200, entry)
             } catch (error) {
               sendJson(res, 500, { error: error.message || 'Failed to save travel entry' })
+            }
+            return
+          }
+
+          sendJson(res, 405, { error: 'Method not allowed' })
+          return
+        }
+
+        if (req.url === '/api/roles') {
+          if (req.method === 'GET') {
+            try {
+              const roles = await listRoles(rootDir)
+              sendJson(res, 200, roles)
+            } catch (error) {
+              sendJson(res, 500, { error: error.message || 'Failed to load roles' })
+            }
+            return
+          }
+
+          if (req.method === 'POST') {
+            try {
+              const body = await readRequestBody(req)
+              const payload = JSON.parse(body)
+              const entry = await addRoleEntry(rootDir, payload)
+              sendJson(res, 200, entry)
+            } catch (error) {
+              sendJson(res, 500, { error: error.message || 'Failed to save role entry' })
             }
             return
           }

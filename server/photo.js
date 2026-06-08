@@ -3,10 +3,18 @@ import path from 'path'
 import { randomUUID } from 'crypto'
 import sharp from 'sharp'
 import {
+  batchSyncPhotoTravelLinks,
+  findTravelByName,
   removePhotoIdsFromTravels,
   syncPhotoTravelLink,
   validateFromTravel,
 } from './travel.js'
+import {
+  batchSyncPhotoRoleLinks,
+  normalizeRoleList,
+  removePhotoIdsFromRoles,
+  validateRoles,
+} from './role.js'
 
 const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp'])
 const THUMB_SIZE = 120
@@ -62,11 +70,31 @@ async function readPhotos(photoFile) {
     const raw = await fs.readFile(photoFile, 'utf-8')
     if (!raw.trim()) return []
     const photos = JSON.parse(raw)
-    return Array.isArray(photos) ? photos : []
+    if (!Array.isArray(photos)) return []
+
+    let changed = false
+    const normalized = photos.map((photo) => {
+      const role = normalizeRoleList(photo.role)
+      if (!Array.isArray(photo.role)) {
+        changed = true
+        return { ...photo, role }
+      }
+      return photo
+    })
+
+    if (changed) {
+      await writePhotos(photoFile, normalized)
+    }
+
+    return normalized
   } catch (error) {
     if (error.code === 'ENOENT') return []
     throw error
   }
+}
+
+export function normalizeRoles(role) {
+  return normalizeRoleList(role)
 }
 
 async function findPhotoById(rootDir, id) {
@@ -124,18 +152,112 @@ export async function listPhotos(rootDir) {
   )
 }
 
-export async function listPhotosPaginated(rootDir, offset = 0, limit = 20) {
+export async function listPhotosPaginated(rootDir, offset = 0, limit = 20, filter = null) {
   const photos = await listPhotos(rootDir)
+  const filtered = filterPhotos(photos, filter)
   const safeOffset = Math.max(0, Number(offset) || 0)
   const safeLimit = Math.min(50, Math.max(1, Number(limit) || 20))
-  const items = photos.slice(safeOffset, safeOffset + safeLimit)
+  const items = filtered.slice(safeOffset, safeOffset + safeLimit)
 
   return {
     items,
-    total: photos.length,
+    total: filtered.length,
     offset: safeOffset,
     limit: safeLimit,
-    hasMore: safeOffset + safeLimit < photos.length,
+    hasMore: safeOffset + safeLimit < filtered.length,
+  }
+}
+
+function filterPhotos(photos, filter) {
+  const normalized = normalizeCombinedPhotoFilter(filter)
+  let result = photos
+
+  if (normalized.travel === 'uncategorized') {
+    result = result.filter((photo) => !photo.fromtravel)
+  } else if (normalized.travel !== 'all') {
+    result = result.filter((photo) => photo.fromtravel === normalized.travel)
+  }
+
+  const roleNames = normalized.roleNames
+  const roleUncategorized = normalized.roleUncategorized
+
+  if (roleUncategorized || roleNames.length > 0) {
+    result = result.filter((photo) => {
+      const roles = normalizeRoles(photo.role)
+      if (roleUncategorized && roles.length === 0) {
+        return true
+      }
+      if (roleNames.length > 0 && roleNames.some((name) => roles.includes(name))) {
+        return true
+      }
+      return false
+    })
+  }
+
+  return result
+}
+
+function normalizeCombinedPhotoFilter(filter) {
+  if (!filter) {
+    return { travel: 'all', roleNames: [], roleUncategorized: false }
+  }
+
+  if (filter.type) {
+    const base = { travel: 'all', roleNames: [], roleUncategorized: false }
+    if (filter.type === 'uncategorized') {
+      base.travel = 'uncategorized'
+    } else if (filter.type === 'travel' && filter.name) {
+      base.travel = filter.name
+    } else if (filter.type === 'role-uncategorized') {
+      base.roleUncategorized = true
+    } else if (filter.type === 'role' && filter.name) {
+      base.roleNames = [filter.name]
+    }
+    return base
+  }
+
+  return {
+    travel: filter.travel ?? 'all',
+    roleNames: Array.isArray(filter.roleNames) ? filter.roleNames.filter(Boolean) : [],
+    roleUncategorized: !!filter.roleUncategorized,
+  }
+}
+
+export function parsePhotoFilter(searchParams) {
+  const legacyFilterType = searchParams.get('filter')
+  const fromtravel = searchParams.get('fromtravel')
+  const fromrole = searchParams.get('fromrole')
+
+  if (legacyFilterType && legacyFilterType !== 'all') {
+    if (legacyFilterType === 'uncategorized') {
+      return { travel: 'uncategorized', roleNames: [], roleUncategorized: false }
+    }
+    if (legacyFilterType === 'travel' && fromtravel) {
+      return { travel: fromtravel, roleNames: [], roleUncategorized: false }
+    }
+    if (legacyFilterType === 'role-uncategorized') {
+      return { travel: 'all', roleNames: [], roleUncategorized: true }
+    }
+    if (legacyFilterType === 'role' && fromrole) {
+      return { travel: 'all', roleNames: [fromrole], roleUncategorized: false }
+    }
+  }
+
+  const travelFilter = searchParams.get('travelFilter')
+  const roles = searchParams.get('roles')
+  const roleUncategorized = searchParams.get('roleUncategorized') === '1'
+
+  let travel = 'all'
+  if (travelFilter === 'uncategorized') {
+    travel = 'uncategorized'
+  } else if (travelFilter === 'travel' && fromtravel) {
+    travel = fromtravel
+  }
+
+  return {
+    travel,
+    roleNames: roles ? roles.split(',').map((item) => item.trim()).filter(Boolean) : [],
+    roleUncategorized,
   }
 }
 
@@ -183,6 +305,19 @@ async function removeFileIfExists(filePath) {
   }
 }
 
+function applyTravelFields(fromtravel, travel, fields) {
+  if (!fromtravel || !travel) {
+    return fields
+  }
+
+  return {
+    ...fields,
+    lon: travel.lon,
+    lat: travel.lat,
+    traveltime: travel.time,
+  }
+}
+
 export async function updatePhoto(rootDir, id, payload) {
   const { photoFile } = getPhotoPaths(rootDir)
   const photos = await readPhotos(photoFile)
@@ -215,25 +350,143 @@ export async function updatePhoto(rootDir, id, payload) {
   }
 
   const previousFromTravel = photos[index].fromtravel ?? null
+  const previousRoles = normalizeRoles(photos[index].role)
   const fromtravel = await validateFromTravel(rootDir, payload.fromtravel)
-  const traveltime =
+  let role = previousRoles
+  if (payload.role !== undefined) {
+    role = await validateRoles(rootDir, payload.role)
+  }
+  const travel = fromtravel ? await findTravelByName(rootDir, fromtravel) : null
+  let traveltime =
     payload.traveltime === null || payload.traveltime === undefined || payload.traveltime === ''
       ? null
       : String(payload.traveltime)
 
+  const travelFields = applyTravelFields(fromtravel, travel, { lon, lat, traveltime })
+
   photos[index] = {
     ...photos[index],
     photoname,
-    lon,
-    lat,
+    lon: travelFields.lon,
+    lat: travelFields.lat,
     fromtravel,
-    traveltime,
+    traveltime: travelFields.traveltime,
+    role,
     notes: payload.notes?.trim() ? payload.notes.trim() : null,
   }
 
   await writePhotos(photoFile, photos)
   await syncPhotoTravelLink(rootDir, id, previousFromTravel, fromtravel)
+  if (payload.role !== undefined) {
+    await batchSyncPhotoRoleLinks(rootDir, [
+      { photoId: id, oldRoleNames: previousRoles, newRoleNames: role },
+    ])
+  }
   return photos[index]
+}
+
+export async function batchUpdatePhotosFromTravel(rootDir, ids, fromtravelRaw) {
+  if (!Array.isArray(ids) || ids.length === 0) {
+    throw new Error('No photos selected')
+  }
+
+  const fromtravel = await validateFromTravel(rootDir, fromtravelRaw)
+  const travel = fromtravel ? await findTravelByName(rootDir, fromtravel) : null
+
+  const { photoFile } = getPhotoPaths(rootDir)
+  const photos = await readPhotos(photoFile)
+  const idSet = new Set(ids)
+  const syncTasks = []
+
+  for (let index = 0; index < photos.length; index += 1) {
+    const photo = photos[index]
+    if (!idSet.has(photo.id)) continue
+
+    const previousFromTravel = photo.fromtravel ?? null
+    const travelFields = applyTravelFields(fromtravel, travel, {
+      lon: photo.lon,
+      lat: photo.lat,
+      traveltime: photo.traveltime,
+    })
+
+    photos[index] = {
+      ...photo,
+      fromtravel,
+      lon: travelFields.lon,
+      lat: travelFields.lat,
+      traveltime: travelFields.traveltime,
+    }
+    syncTasks.push({ id: photo.id, previousFromTravel })
+  }
+
+  if (syncTasks.length === 0) {
+    throw new Error('No matching photos found')
+  }
+
+  await writePhotos(photoFile, photos)
+
+  await batchSyncPhotoTravelLinks(
+    rootDir,
+    syncTasks.map(({ id, previousFromTravel }) => ({
+      photoId: id,
+      oldTravelName: previousFromTravel,
+      newTravelName: fromtravel,
+    })),
+  )
+
+  const updated = photos.filter((photo) => idSet.has(photo.id))
+
+  return {
+    updated,
+    count: updated.length,
+  }
+}
+
+export async function batchUpdatePhotosFromRole(rootDir, ids, roleRaw) {
+  if (!Array.isArray(ids) || ids.length === 0) {
+    throw new Error('No photos selected')
+  }
+
+  const role = await validateRoles(rootDir, roleRaw)
+
+  const { photoFile } = getPhotoPaths(rootDir)
+  const photos = await readPhotos(photoFile)
+  const idSet = new Set(ids)
+  const syncTasks = []
+
+  for (let index = 0; index < photos.length; index += 1) {
+    const photo = photos[index]
+    if (!idSet.has(photo.id)) continue
+
+    const previousRoles = normalizeRoles(photo.role)
+    photos[index] = {
+      ...photo,
+      role,
+    }
+    syncTasks.push({ id: photo.id, previousRoles })
+  }
+
+  if (syncTasks.length === 0) {
+    throw new Error('No matching photos found')
+  }
+
+  await writePhotos(photoFile, photos)
+
+  await batchSyncPhotoRoleLinks(
+    rootDir,
+    syncTasks.map(({ id, previousRoles }) => ({
+      photoId: id,
+      oldRoleNames: previousRoles,
+      newRoleNames: role,
+    })),
+  )
+
+  const updated = photos.filter((photo) => idSet.has(photo.id))
+
+  return {
+    updated,
+    count: updated.length,
+  }
 }
 
 export async function deletePhotos(rootDir, ids) {
@@ -258,6 +511,10 @@ export async function deletePhotos(rootDir, ids) {
   const remaining = photos.filter((photo) => !idSet.has(photo.id))
   await writePhotos(photoFile, remaining)
   await removePhotoIdsFromTravels(
+    rootDir,
+    toDelete.map((photo) => photo.id),
+  )
+  await removePhotoIdsFromRoles(
     rootDir,
     toDelete.map((photo) => photo.id),
   )
@@ -291,6 +548,7 @@ export async function importPhoto(rootDir, buffer, originalFilename, mimeType) {
     importtime: new Date().toISOString(),
     fromtravel: null,
     traveltime: null,
+    role: [],
     filepath: path.join('JournalData', 'Album', filename).replace(/\\/g, '/'),
     notes: null,
   }

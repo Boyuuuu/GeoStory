@@ -2,6 +2,8 @@
 import { computed, reactive, ref, watch } from 'vue'
 import { updatePhoto } from '../../api/photo.js'
 import { fetchTravels } from '../../api/travel.js'
+import { fetchRoles } from '../../api/role.js'
+import RoleMultiSelect from './RoleMultiSelect.vue'
 
 const props = defineProps({
   collapsed: {
@@ -22,6 +24,7 @@ const isSaving = ref(false)
 const error = ref('')
 const travelOptions = ref([])
 const travels = ref([])
+const roleOptions = ref([])
 
 function findTravelByName(name) {
   if (!name) return null
@@ -44,6 +47,11 @@ function applyTravelDefaults(targetForm, travel, photo) {
   targetForm.traveltime = toDatetimeLocal(photo?.traveltime ?? travel.time)
 }
 
+function formatRoleList(roles) {
+  if (!Array.isArray(roles) || roles.length === 0) return '—'
+  return roles.join(', ')
+}
+
 const allFields = computed(() => {
   if (!props.photo) return []
 
@@ -56,7 +64,8 @@ const allFields = computed(() => {
     { key: 'lat', label: 'Latitude', value: formatValue(coords.lat) },
     { key: 'importtime', label: 'Import Time', value: formatTime(props.photo.importtime) },
     { key: 'fromtravel', label: 'From Travel', value: formatValue(props.photo.fromtravel) },
-    { key: 'traveltime', label: 'Travel Time', value: formatTime(props.photo.traveltime) },
+    { key: 'role', label: 'Role', value: formatRoleList(props.photo.role) },
+    { key: 'traveltime', label: 'Travel Time', value: formatTime(props.photo.traveltime ?? findTravelByName(props.photo.fromtravel)?.time) },
     { key: 'filepath', label: 'File Path', value: props.photo.filepath, detailedOnly: true },
     { key: 'notes', label: 'Notes', value: formatValue(props.photo.notes) },
   ]
@@ -67,6 +76,7 @@ const editForm = reactive({
   lon: '',
   lat: '',
   fromtravel: '',
+  roles: [],
   traveltime: '',
   notes: '',
 })
@@ -108,6 +118,7 @@ function resetEditForm() {
 
   editForm.photoname = props.photo.photoname ?? ''
   editForm.fromtravel = props.photo.fromtravel ?? ''
+  editForm.roles = Array.isArray(props.photo.role) ? [...props.photo.role] : []
   editForm.notes = props.photo.notes ?? ''
 
   const travel = findTravelByName(editForm.fromtravel)
@@ -128,6 +139,15 @@ async function loadTravels() {
   } catch {
     travels.value = []
     travelOptions.value = []
+  }
+}
+
+async function loadRoles() {
+  try {
+    const items = await fetchRoles()
+    roleOptions.value = items.map((role) => role.name).filter(Boolean)
+  } catch {
+    roleOptions.value = []
   }
 }
 
@@ -155,6 +175,7 @@ async function saveEdit() {
       lon: editForm.lon === '' ? null : editForm.lon,
       lat: editForm.lat === '' ? null : editForm.lat,
       fromtravel: editForm.fromtravel || null,
+      role: editForm.roles,
       traveltime: editForm.traveltime || null,
       notes: editForm.notes,
     })
@@ -200,12 +221,19 @@ watch(
 watch(
   () => props.collapsed,
   (collapsed) => {
-    if (!collapsed && travelOptions.value.length === 0) {
-      loadTravels()
+    if (!collapsed) {
+      if (travelOptions.value.length === 0) {
+        loadTravels()
+      }
+      if (roleOptions.value.length === 0) {
+        loadRoles()
+      }
     }
   },
   { immediate: true },
 )
+
+defineExpose({ loadTravels, loadRoles })
 </script>
 
 <template>
@@ -267,6 +295,11 @@ watch(
             </option>
           </select>
         </label>
+
+        <div class="edit-field">
+          <span class="edit-label">Role</span>
+          <RoleMultiSelect v-model="editForm.roles" :options="roleOptions" :disabled="isSaving" />
+        </div>
 
         <label class="edit-field">
           <span class="edit-label">Travel Time</span>

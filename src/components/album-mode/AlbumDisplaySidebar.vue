@@ -1,15 +1,28 @@
 <script setup>
-import { nextTick, onMounted, onUnmounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   BATCH_SIZE,
+  batchUpdatePhotosFromTravel,
+  batchUpdatePhotosFromRole,
   deletePhotos,
   fetchPhotosBatch,
   getPhotoThumbnailUrl,
   importPhotos,
   isImageFile,
 } from '../../api/photo.js'
+import { fetchTravels, createTravel } from '../../api/travel.js'
+import { fetchRoles, createRole } from '../../api/role.js'
+import JournalImportDialog from '../map-mode/JournalImportDialog.vue'
+import RoleImportDialog from './RoleImportDialog.vue'
+import RoleMultiSelect from './RoleMultiSelect.vue'
+import {
+  createDefaultPhotoFilter,
+  formatPhotoFilterSummary,
+  normalizePhotoFilter,
+  photoFilterKey,
+} from '../../utils/photoFilter.js'
 
-defineProps({
+const props = defineProps({
   collapsed: {
     type: Boolean,
     default: false,
@@ -18,15 +31,31 @@ defineProps({
     type: String,
     default: null,
   },
+  photoFilter: {
+    type: Object,
+    default: () => createDefaultPhotoFilter(),
+  },
 })
 
-const emit = defineEmits(['imported', 'select', 'deleted'])
+const emit = defineEmits(['imported', 'select', 'deleted', 'batch-updated', 'travel-imported', 'role-imported', 'photos-changed'])
 
 const isDragging = ref(false)
 const isImporting = ref(false)
 const isDeleting = ref(false)
+const isUpdatingTravel = ref(false)
+const isUpdatingRole = ref(false)
 const isSelectMode = ref(false)
+const travelDialogOpen = ref(false)
+const travelDialogRef = ref(null)
+const isImportingTravel = ref(false)
+const roleDialogOpen = ref(false)
+const roleDialogRef = ref(null)
+const isImportingRole = ref(false)
 const selectedIds = ref([])
+const batchFromTravel = ref('')
+const batchRoles = ref([])
+const travelOptions = ref([])
+const roleOptions = ref([])
 const error = ref('')
 const fileInputRef = ref(null)
 
@@ -37,6 +66,20 @@ const loadingPhotos = ref(false)
 const loadSentinelRef = ref(null)
 const galleryScrollRef = ref(null)
 let loadObserver = null
+let fetchGeneration = 0
+
+const filterSummary = computed(() => formatPhotoFilterSummary(props.photoFilter))
+const totalFilteredCount = ref(null)
+
+const resultCountLabel = computed(() => {
+  if (loadingPhotos.value && displayedPhotos.value.length === 0) {
+    return 'Loading filtered photos…'
+  }
+  if (totalFilteredCount.value === null) {
+    return filterSummary.value
+  }
+  return `${filterSummary.value} · ${totalFilteredCount.value} photo${totalFilteredCount.value === 1 ? '' : 's'}`
+})
 
 function openFilePicker() {
   if (isImporting.value) return
@@ -44,18 +87,24 @@ function openFilePicker() {
 }
 
 async function loadMorePhotos(reset = false) {
-  if (loadingPhotos.value) return
+  if (loadingPhotos.value && !reset) return
   if (!reset && !hasMorePhotos.value) return
 
+  const generation = reset ? ++fetchGeneration : fetchGeneration
   loadingPhotos.value = true
   error.value = ''
 
   try {
     const offset = reset ? 0 : photoOffset.value
-    const data = await fetchPhotosBatch(offset, BATCH_SIZE)
+    const filter = normalizePhotoFilter(props.photoFilter)
+    const data = await fetchPhotosBatch(offset, BATCH_SIZE, filter)
+
+    if (generation !== fetchGeneration) return
 
     if (reset) {
       displayedPhotos.value = data.items
+      totalFilteredCount.value = data.total
+      galleryScrollRef.value?.scrollTo({ top: 0, behavior: 'auto' })
     } else {
       displayedPhotos.value.push(...data.items)
     }
@@ -63,9 +112,12 @@ async function loadMorePhotos(reset = false) {
     photoOffset.value = offset + data.items.length
     hasMorePhotos.value = data.hasMore
   } catch (loadError) {
+    if (generation !== fetchGeneration) return
     error.value = loadError.message || 'Failed to load photos'
   } finally {
-    loadingPhotos.value = false
+    if (generation === fetchGeneration) {
+      loadingPhotos.value = false
+    }
   }
 }
 
@@ -91,6 +143,7 @@ async function handleFiles(fileList) {
   try {
     const entries = await importPhotos(files)
     emit('imported', entries)
+    emit('photos-changed')
     await refreshPhotos()
   } catch (importError) {
     error.value = importError.message || 'Failed to import photos'
@@ -159,12 +212,108 @@ function togglePhotoSelection(id) {
 function enterSelectMode() {
   isSelectMode.value = true
   selectedIds.value = []
+  batchFromTravel.value = ''
+  batchRoles.value = []
   error.value = ''
+  loadTravels()
+  loadRoles()
 }
 
 function cancelSelectMode() {
   isSelectMode.value = false
   selectedIds.value = []
+  batchFromTravel.value = ''
+  batchRoles.value = []
+}
+
+async function loadTravels() {
+  try {
+    const travels = await fetchTravels()
+    travelOptions.value = travels.map((travel) => travel.name).filter(Boolean)
+  } catch {
+    travelOptions.value = []
+  }
+}
+
+async function loadRoles() {
+  try {
+    const roles = await fetchRoles()
+    roleOptions.value = roles.map((role) => role.name).filter(Boolean)
+  } catch {
+    roleOptions.value = []
+  }
+}
+
+async function handleTravelImport(data) {
+  isImportingTravel.value = true
+  error.value = ''
+
+  try {
+    const entry = await createTravel(data)
+    await loadTravels()
+    emit('travel-imported', entry)
+    travelDialogRef.value?.close()
+  } catch (importError) {
+    travelDialogOpen.value = true
+    travelDialogRef.value?.setError(importError.message || 'Failed to save travel entry')
+  } finally {
+    isImportingTravel.value = false
+  }
+}
+
+async function handleRoleImport(data) {
+  isImportingRole.value = true
+  error.value = ''
+
+  try {
+    await createRole(data)
+    await loadRoles()
+    emit('role-imported')
+    roleDialogRef.value?.close()
+  } catch (importError) {
+    roleDialogOpen.value = true
+    roleDialogRef.value?.setError(importError.message || 'Failed to save role entry')
+  } finally {
+    isImportingRole.value = false
+  }
+}
+
+async function applyBatchFromTravel() {
+  if (selectedIds.value.length === 0 || isUpdatingTravel.value) return
+
+  isUpdatingTravel.value = true
+  error.value = ''
+
+  try {
+    const result = await batchUpdatePhotosFromTravel(selectedIds.value, batchFromTravel.value || null)
+    emit('batch-updated', result.updated)
+    emit('photos-changed')
+    cancelSelectMode()
+    await refreshPhotos()
+  } catch (updateError) {
+    error.value = updateError.message || 'Failed to update From Travel'
+  } finally {
+    isUpdatingTravel.value = false
+  }
+}
+
+async function applyBatchRoles() {
+  if (selectedIds.value.length === 0 || isUpdatingRole.value) return
+
+  isUpdatingRole.value = true
+  error.value = ''
+
+  try {
+    const result = await batchUpdatePhotosFromRole(selectedIds.value, batchRoles.value)
+    emit('batch-updated', result.updated)
+    emit('photos-changed')
+    cancelSelectMode()
+    await refreshPhotos()
+  } catch (updateError) {
+    error.value = updateError.message || 'Failed to update roles'
+  } finally {
+    isUpdatingRole.value = false
+  }
 }
 
 async function confirmDelete() {
@@ -180,6 +329,7 @@ async function confirmDelete() {
   try {
     const result = await deletePhotos(selectedIds.value)
     emit('deleted', result.deletedIds)
+    emit('photos-changed')
     cancelSelectMode()
     await refreshPhotos()
   } catch (deleteError) {
@@ -200,7 +350,22 @@ function updatePhotoInList(updated) {
   }
 }
 
-defineExpose({ updatePhotoInList })
+function updatePhotosInList(updatedPhotos) {
+  for (const updated of updatedPhotos) {
+    updatePhotoInList(updated)
+  }
+}
+
+defineExpose({ updatePhotoInList, updatePhotosInList, refreshPhotos })
+
+watch(
+  () => photoFilterKey(props.photoFilter),
+  async () => {
+    cancelSelectMode()
+    await refreshPhotos()
+  },
+  { flush: 'post' },
+)
 
 onMounted(async () => {
   await loadMorePhotos(true)
@@ -216,23 +381,49 @@ onUnmounted(() => {
 <template>
   <aside class="display-sidebar" :class="{ collapsed }">
     <div v-if="!collapsed" class="panel-body">
-      <h2 class="panel-title">Album</h2>
+      <div v-if="!isSelectMode" class="import-section">
+        <button
+          type="button"
+          class="drop-zone"
+          :class="{ dragging: isDragging, importing: isImporting }"
+          :disabled="isImporting"
+          @click="openFilePicker"
+          @dragenter="onDragEnter"
+          @dragover="onDragOver"
+          @dragleave="onDragLeave"
+          @drop="onDrop"
+        >
+          <span class="drop-title">Import Photos</span>
+          <span class="drop-hint">Drag or click to browse</span>
+        </button>
 
-      <button
-        type="button"
-        class="drop-zone"
-        :class="{ dragging: isDragging, importing: isImporting }"
-        :disabled="isImporting"
-        @click="openFilePicker"
-        @dragenter="onDragEnter"
-        @dragover="onDragOver"
-        @dragleave="onDragLeave"
-        @drop="onDrop"
-      >
-        <span class="drop-title">Import Photos</span>
-        <span class="drop-hint">Drag images here or click to browse</span>
-        <span class="drop-hint">Single or batch import supported</span>
-      </button>
+        <div class="top-actions-row">
+          <button
+            type="button"
+            class="top-action-btn top-action-btn-accent"
+            :disabled="isImporting || displayedPhotos.length === 0"
+            @click="enterSelectMode"
+          >
+            Select
+          </button>
+          <button
+            type="button"
+            class="top-action-btn"
+            :disabled="isImportingTravel"
+            @click="travelDialogOpen = true"
+          >
+            Import Travel
+          </button>
+          <button
+            type="button"
+            class="top-action-btn"
+            :disabled="isImportingRole"
+            @click="roleDialogOpen = true"
+          >
+            Import Role
+          </button>
+        </div>
+      </div>
 
       <input
         ref="fileInputRef"
@@ -243,12 +434,55 @@ onUnmounted(() => {
         @change="onFileChange"
       />
 
-      <div class="panel-toolbar">
-        <template v-if="isSelectMode">
+      <div v-if="isSelectMode" class="select-mode-panel">
+        <div class="batch-travel-bar">
+          <label class="batch-travel-field">
+            <span class="batch-travel-label">From Travel</span>
+            <select
+              v-model="batchFromTravel"
+              class="batch-travel-select"
+              :disabled="isUpdatingTravel || isUpdatingRole || isDeleting"
+            >
+              <option value="">— None —</option>
+              <option v-for="name in travelOptions" :key="name" :value="name">
+                {{ name }}
+              </option>
+            </select>
+          </label>
+          <button
+            type="button"
+            class="toolbar-btn toolbar-btn-primary"
+            :disabled="selectedIds.length === 0 || isUpdatingTravel || isUpdatingRole || isDeleting"
+            @click="applyBatchFromTravel"
+          >
+            {{ isUpdatingTravel ? 'Applying…' : `Apply (${selectedIds.length})` }}
+          </button>
+        </div>
+
+        <div class="batch-travel-bar">
+          <div class="batch-travel-field">
+            <span class="batch-travel-label">Role</span>
+            <RoleMultiSelect
+              v-model="batchRoles"
+              :options="roleOptions"
+              :disabled="isUpdatingTravel || isUpdatingRole || isDeleting"
+            />
+          </div>
+          <button
+            type="button"
+            class="toolbar-btn toolbar-btn-primary"
+            :disabled="selectedIds.length === 0 || isUpdatingTravel || isUpdatingRole || isDeleting"
+            @click="applyBatchRoles"
+          >
+            {{ isUpdatingRole ? 'Applying…' : `Apply (${selectedIds.length})` }}
+          </button>
+        </div>
+
+        <div class="select-mode-toolbar">
           <button
             type="button"
             class="toolbar-btn toolbar-btn-danger"
-            :disabled="selectedIds.length === 0 || isDeleting"
+            :disabled="selectedIds.length === 0 || isDeleting || isUpdatingTravel || isUpdatingRole"
             @click="confirmDelete"
           >
             {{ isDeleting ? 'Deleting…' : `Delete (${selectedIds.length})` }}
@@ -256,24 +490,17 @@ onUnmounted(() => {
           <button
             type="button"
             class="toolbar-btn"
-            :disabled="isDeleting"
+            :disabled="isDeleting || isUpdatingTravel || isUpdatingRole"
             @click="cancelSelectMode"
           >
             Cancel
           </button>
-        </template>
-        <button
-          v-else
-          type="button"
-          class="toolbar-btn"
-          :disabled="isImporting || displayedPhotos.length === 0"
-          @click="enterSelectMode"
-        >
-          Select
-        </button>
+        </div>
       </div>
 
       <p v-if="isImporting" class="status-text">Importing…</p>
+
+      <p class="sidebar-filter-bar">{{ resultCountLabel }}</p>
 
       <div ref="galleryScrollRef" class="gallery-scroll">
         <div v-if="displayedPhotos.length" class="photo-grid">
@@ -301,7 +528,7 @@ onUnmounted(() => {
           </button>
         </div>
 
-        <p v-else-if="!loadingPhotos" class="empty-text">No photos yet</p>
+        <p v-else-if="!loadingPhotos" class="empty-text">No photos in this album</p>
 
         <div ref="loadSentinelRef" class="load-sentinel">
           <span v-if="loadingPhotos" class="status-text">Loading…</span>
@@ -310,6 +537,20 @@ onUnmounted(() => {
 
       <p v-if="error" class="error-text">{{ error }}</p>
     </div>
+
+    <JournalImportDialog
+      ref="travelDialogRef"
+      v-model:open="travelDialogOpen"
+      :submitting="isImportingTravel"
+      @submit="handleTravelImport"
+    />
+
+    <RoleImportDialog
+      ref="roleDialogRef"
+      v-model:open="roleDialogOpen"
+      :submitting="isImportingRole"
+      @submit="handleRoleImport"
+    />
   </aside>
 </template>
 
@@ -324,25 +565,77 @@ onUnmounted(() => {
 .panel-body {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
   height: 100%;
   min-height: 0;
   padding: 16px;
   box-sizing: border-box;
 }
 
-.panel-title {
-  margin: 0;
-  font-size: 14px;
-  font-weight: 600;
-  color: var(--text-h);
+.import-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
   flex-shrink: 0;
 }
 
-.panel-toolbar {
+.top-actions-row {
   display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.top-action-btn {
+  flex: 1;
+  min-width: 0;
+  padding: 8px 6px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.25;
+  text-align: center;
+  color: var(--text-h);
+  background: var(--surface);
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s, filter 0.15s;
+}
+
+.top-action-btn:hover:not(:disabled) {
+  background: var(--bg);
+  border-color: var(--accent-border);
+}
+
+.top-action-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.top-action-btn-accent {
+  color: #fff;
+  background: var(--accent);
+  border-color: transparent;
+}
+
+.top-action-btn-accent:hover:not(:disabled) {
+  filter: brightness(1.05);
+  background: var(--accent);
+}
+
+.select-mode-panel {
+  display: flex;
+  flex-direction: column;
   gap: 8px;
   flex-shrink: 0;
+}
+
+.select-mode-toolbar {
+  display: flex;
+  gap: 8px;
+}
+
+.select-mode-toolbar .toolbar-btn {
+  flex: 1;
 }
 
 .toolbar-btn {
@@ -378,15 +671,67 @@ onUnmounted(() => {
   box-shadow: none;
 }
 
+.toolbar-btn-primary {
+  color: #fff;
+  background: var(--accent);
+}
+
+.toolbar-btn-primary:hover:not(:disabled) {
+  filter: brightness(1.05);
+}
+
+.batch-travel-bar {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.batch-travel-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1;
+  min-width: 0;
+}
+
+.batch-travel-label {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-h);
+}
+
+.batch-travel-select {
+  width: 100%;
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 12px;
+  font-family: inherit;
+  color: var(--text-h);
+  background: var(--bg);
+  box-sizing: border-box;
+}
+
+.batch-travel-select:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.batch-travel-bar .toolbar-btn-primary {
+  flex: 0 0 auto;
+  min-width: 96px;
+}
+
 .drop-zone {
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 6px;
+  gap: 2px;
   width: 100%;
-  min-height: 120px;
-  padding: 16px 12px;
+  min-height: 52px;
+  padding: 10px 12px;
   border: 1px dashed var(--border);
   border-radius: 8px;
   background: transparent;
@@ -514,6 +859,18 @@ onUnmounted(() => {
   margin: 0;
   font-size: 12px;
   color: var(--text);
+}
+
+.sidebar-filter-bar {
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-h);
+  background: var(--surface);
+  flex-shrink: 0;
 }
 
 .empty-text {

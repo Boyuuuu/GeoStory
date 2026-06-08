@@ -1,5 +1,7 @@
 <script setup>
 import { reactive, ref } from 'vue'
+import { searchLocations } from '../../api/geocode.js'
+import LocationPickerDialog from './LocationPickerDialog.vue'
 
 const open = defineModel('open', { type: Boolean, default: false })
 
@@ -8,9 +10,19 @@ defineProps({
     type: Boolean,
     default: false,
   },
+  allowPickFromMap: {
+    type: Boolean,
+    default: true,
+  },
 })
 
-const emit = defineEmits(['submit', 'pick-from-map'])
+const emit = defineEmits(['submit'])
+
+const locationPickerOpen = ref(false)
+const locationSearchQuery = ref('')
+const locationSearchResults = ref([])
+const locationSearching = ref(false)
+const locationSearchError = ref('')
 
 const form = reactive({
   name: '',
@@ -29,6 +41,9 @@ function resetForm() {
   form.time = ''
   form.remark = ''
   error.value = ''
+  locationSearchQuery.value = ''
+  locationSearchResults.value = []
+  locationSearchError.value = ''
 }
 
 function close() {
@@ -49,6 +64,53 @@ function setCoordinates(longitude, latitude) {
   form.longitude = longitude.toFixed(6)
   form.latitude = latitude.toFixed(6)
   error.value = ''
+  locationSearchError.value = ''
+}
+
+async function runLocationSearch() {
+  const query = locationSearchQuery.value.trim()
+  if (!query) {
+    locationSearchResults.value = []
+    locationSearchError.value = ''
+    return
+  }
+
+  locationSearching.value = true
+  locationSearchError.value = ''
+
+  try {
+    locationSearchResults.value = await searchLocations(query)
+    if (locationSearchResults.value.length === 0) {
+      locationSearchError.value = 'No locations found'
+    }
+  } catch {
+    locationSearchResults.value = []
+    locationSearchError.value = 'Failed to search locations'
+  } finally {
+    locationSearching.value = false
+  }
+}
+
+function applyLocationSearchResult(result) {
+  setCoordinates(result.longitude, result.latitude)
+  if (!form.name.trim() && result.label) {
+    form.name = result.label.split(',')[0].trim()
+  }
+  locationSearchResults.value = []
+  locationSearchError.value = ''
+}
+
+function openLocationPicker() {
+  error.value = ''
+  locationPickerOpen.value = true
+}
+
+function handleLocationPicked({ longitude, latitude }) {
+  setCoordinates(longitude, latitude)
+}
+
+function requestPickFromMap() {
+  openLocationPicker()
 }
 
 function setError(message) {
@@ -101,11 +163,6 @@ function handleSubmit() {
   emit('submit', data)
 }
 
-function requestPickFromMap() {
-  error.value = ''
-  emit('pick-from-map')
-}
-
 function onBackdropClick(event) {
   if (event.target === event.currentTarget) close()
 }
@@ -137,6 +194,31 @@ defineExpose({ hideForPick, showAfterPick, setCoordinates, setError, resetForm, 
 
           <div class="field">
             <span class="field-label">Coordinates</span>
+            <div v-if="allowPickFromMap" class="location-search-row">
+              <input
+                v-model="locationSearchQuery"
+                type="text"
+                class="field-input"
+                placeholder="Search city, place, or address…"
+                @keydown.enter.prevent="runLocationSearch"
+              />
+              <button
+                type="button"
+                class="search-btn"
+                :disabled="locationSearching"
+                @click="runLocationSearch"
+              >
+                {{ locationSearching ? '…' : 'Search' }}
+              </button>
+            </div>
+            <ul v-if="locationSearchResults.length" class="location-results">
+              <li v-for="(result, index) in locationSearchResults" :key="`${result.label}-${index}`">
+                <button type="button" class="location-result-btn" @click="applyLocationSearchResult(result)">
+                  {{ result.label }}
+                </button>
+              </li>
+            </ul>
+            <p v-if="locationSearchError" class="field-hint field-hint-error">{{ locationSearchError }}</p>
             <div class="coord-row">
               <label class="coord-field">
                 <span class="coord-sublabel">Longitude</span>
@@ -159,7 +241,12 @@ defineExpose({ hideForPick, showAfterPick, setCoordinates, setError, resetForm, 
                 />
               </label>
             </div>
-            <button type="button" class="pick-btn" @click="requestPickFromMap">
+            <button
+              v-if="allowPickFromMap"
+              type="button"
+              class="pick-btn"
+              @click="requestPickFromMap"
+            >
               Pick from Map
             </button>
           </div>
@@ -192,6 +279,13 @@ defineExpose({ hideForPick, showAfterPick, setCoordinates, setError, resetForm, 
         </form>
       </div>
     </div>
+
+    <LocationPickerDialog
+      v-model:open="locationPickerOpen"
+      :longitude="form.longitude"
+      :latitude="form.latitude"
+      @confirm="handleLocationPicked"
+    />
   </Teleport>
 </template>
 
@@ -273,6 +367,73 @@ defineExpose({ hideForPick, showAfterPick, setCoordinates, setError, resetForm, 
 .coord-row {
   display: flex;
   gap: 8px;
+}
+
+.location-search-row {
+  display: flex;
+  gap: 8px;
+}
+
+.search-btn {
+  flex-shrink: 0;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-h);
+  background: var(--surface);
+  cursor: pointer;
+}
+
+.search-btn:hover:not(:disabled) {
+  border-color: var(--accent-border);
+}
+
+.search-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.location-results {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 120px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+.location-result-btn {
+  width: 100%;
+  padding: 8px 12px;
+  border: none;
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+  text-align: left;
+  color: var(--text-h);
+  background: transparent;
+  cursor: pointer;
+}
+
+.location-results li:last-child .location-result-btn {
+  border-bottom: none;
+}
+
+.location-result-btn:hover {
+  background: var(--bg);
+}
+
+.field-hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text);
+}
+
+.field-hint-error {
+  color: #dc2626;
 }
 
 .coord-field {

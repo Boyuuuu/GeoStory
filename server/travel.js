@@ -64,8 +64,48 @@ async function resolveUniqueTravelId(travelFile, date = new Date()) {
   }
 }
 
+async function readPhotoIdSet(rootDir) {
+  const { photoFile } = getPhotoPaths(rootDir)
+
+  try {
+    const raw = await fs.readFile(photoFile, 'utf-8')
+    if (!raw.trim()) return new Set()
+    const photos = JSON.parse(raw)
+    if (!Array.isArray(photos)) return new Set()
+    return new Set(photos.map((photo) => photo.id).filter(Boolean))
+  } catch (error) {
+    if (error.code === 'ENOENT') return new Set()
+    throw error
+  }
+}
+
+async function pruneTravelPhotoids(rootDir, travels) {
+  const validPhotoIds = await readPhotoIdSet(rootDir)
+  let changed = false
+
+  for (const travel of travels) {
+    const photoIds = normalizePhotoids(travel.photoid)
+    const filtered = photoIds.filter((id) => validPhotoIds.has(id))
+
+    if (filtered.length !== photoIds.length) {
+      travel.photoid = filtered
+      changed = true
+    }
+  }
+
+  if (changed) {
+    const { travelFile } = getTravelPaths(rootDir)
+    await writeTravels(travelFile, travels)
+  }
+
+  return travels
+}
+
 async function findAlbumCoverUrl(rootDir, photoId) {
   if (!photoId) return null
+
+  const validPhotoIds = await readPhotoIdSet(rootDir)
+  if (!validPhotoIds.has(photoId)) return null
 
   const { albumDir } = getPhotoPaths(rootDir)
 
@@ -136,23 +176,58 @@ export async function removePhotoIdFromTravel(rootDir, travelName, photoId) {
 }
 
 export async function syncPhotoTravelLink(rootDir, photoId, oldTravelName, newTravelName) {
-  const previous = oldTravelName || null
-  const next = newTravelName || null
+  await batchSyncPhotoTravelLinks(rootDir, [{ photoId, oldTravelName, newTravelName }])
+}
 
-  if (previous === next) {
-    if (next) {
-      await addPhotoIdToTravel(rootDir, next, photoId)
+export async function batchSyncPhotoTravelLinks(rootDir, links) {
+  if (!Array.isArray(links) || links.length === 0) return
+
+  const { travelFile } = getTravelPaths(rootDir)
+  const travels = await readTravels(travelFile)
+
+  for (const link of links) {
+    const photoId = link.photoId
+    const previous = link.oldTravelName || null
+    const next = link.newTravelName || null
+
+    if (!photoId) continue
+
+    if (previous === next) {
+      if (next) {
+        const travel = travels.find((item) => item.name === next)
+        if (!travel) {
+          throw new Error('Travel not found')
+        }
+        const photoIds = normalizePhotoids(travel.photoid)
+        if (!photoIds.includes(photoId)) {
+          photoIds.push(photoId)
+        }
+        travel.photoid = photoIds
+      }
+      continue
     }
-    return
+
+    if (previous) {
+      const oldTravel = travels.find((item) => item.name === previous)
+      if (oldTravel) {
+        oldTravel.photoid = normalizePhotoids(oldTravel.photoid).filter((id) => id !== photoId)
+      }
+    }
+
+    if (next) {
+      const newTravel = travels.find((item) => item.name === next)
+      if (!newTravel) {
+        throw new Error('Travel not found')
+      }
+      const photoIds = normalizePhotoids(newTravel.photoid)
+      if (!photoIds.includes(photoId)) {
+        photoIds.push(photoId)
+      }
+      newTravel.photoid = photoIds
+    }
   }
 
-  if (previous) {
-    await removePhotoIdFromTravel(rootDir, previous, photoId)
-  }
-
-  if (next) {
-    await addPhotoIdToTravel(rootDir, next, photoId)
-  }
+  await writeTravels(travelFile, travels)
 }
 
 export async function removePhotoIdsFromTravels(rootDir, photoIds) {
@@ -180,7 +255,8 @@ export async function removePhotoIdsFromTravels(rootDir, photoIds) {
 
 export async function listTravels(rootDir, { withCover = false } = {}) {
   const { travelFile } = getTravelPaths(rootDir)
-  const travels = await readTravels(travelFile)
+  let travels = await readTravels(travelFile)
+  travels = await pruneTravelPhotoids(rootDir, travels)
 
   const normalized = travels.map((travel) => ({
     ...travel,

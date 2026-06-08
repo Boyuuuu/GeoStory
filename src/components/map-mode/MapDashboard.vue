@@ -1,5 +1,5 @@
 <script setup>
-import { onMounted, onUnmounted, ref } from 'vue'
+import { onMounted, ref } from 'vue'
 import { fetchTravels } from '../../api/travel.js'
 import UploadPanel from './UploadPanel.vue'
 import MapControlBar from './MapControlBar.vue'
@@ -7,9 +7,7 @@ import MapView from './MapView.vue'
 
 const panelCollapsed = ref(false)
 const mapViewRef = ref(null)
-const uploadPanelRef = ref(null)
 const travelEntries = ref([])
-const isPickingLocation = ref(false)
 const mapCursor = ref(null)
 
 function togglePanel() {
@@ -20,57 +18,16 @@ function resetMapView() {
   mapViewRef.value?.resetView()
 }
 
-async function handleTravelImport(entry) {
-  try {
-    travelEntries.value = await fetchTravels()
-  } catch {
-    travelEntries.value.push(entry)
-  }
-}
-
-function startLocationPick() {
-  isPickingLocation.value = true
-  uploadPanelRef.value?.hideForPick()
-}
-
-function finishLocationPick(longitude, latitude) {
-  isPickingLocation.value = false
-  uploadPanelRef.value?.setCoordinates(longitude, latitude)
-  uploadPanelRef.value?.showAfterPick()
-}
-
-function cancelLocationPick() {
-  if (!isPickingLocation.value) return
-  isPickingLocation.value = false
-  uploadPanelRef.value?.showAfterPick()
-}
-
-function handleLocationPicked({ longitude, latitude }) {
-  if (!isPickingLocation.value) return
-  finishLocationPick(longitude, latitude)
-}
-
 function handleCursorMove(cursor) {
   mapCursor.value = cursor
 }
 
-function onKeyDown(event) {
-  if (event.key === 'Escape') {
-    cancelLocationPick()
-  }
-}
-
 onMounted(async () => {
-  window.addEventListener('keydown', onKeyDown)
   try {
     travelEntries.value = await fetchTravels()
   } catch {
     travelEntries.value = []
   }
-})
-
-onUnmounted(() => {
-  window.removeEventListener('keydown', onKeyDown)
 })
 </script>
 
@@ -85,26 +42,16 @@ onUnmounted(() => {
       >
         {{ panelCollapsed ? '›' : '‹' }}
       </button>
-      <UploadPanel
-        ref="uploadPanelRef"
-        :collapsed="panelCollapsed"
-        @import="handleTravelImport"
-        @pick-from-map="startLocationPick"
-      />
+      <UploadPanel :collapsed="panelCollapsed" />
     </div>
     <div class="map-column">
       <MapControlBar :cursor="mapCursor" @reset="resetMapView" />
       <div class="map-view-wrap">
         <MapView
           ref="mapViewRef"
-          :picking="isPickingLocation"
           :journals="travelEntries"
-          @location-picked="handleLocationPicked"
           @cursor-move="handleCursorMove"
         />
-        <div v-if="isPickingLocation" class="pick-hint">
-          Click the map to pick coordinates · Esc to cancel
-        </div>
       </div>
     </div>
   </div>
@@ -169,22 +116,5 @@ onUnmounted(() => {
   flex: 1;
   min-height: 0;
   position: relative;
-}
-
-.pick-hint {
-  position: absolute;
-  top: 12px;
-  left: 50%;
-  z-index: 5;
-  transform: translateX(-50%);
-  padding: 8px 14px;
-  border-radius: 8px;
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--text-h);
-  background: var(--bg);
-  border: 1px solid var(--border);
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.1);
-  pointer-events: none;
 }
 </style>
